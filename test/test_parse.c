@@ -880,6 +880,8 @@ START_TEST(test_literal)
         "consecutive underscores" },
       { 40, "a literal may not end with an underscore or contain multiple "
         "consecutive underscores" },
+      { 41, "an underscore in a literal must be followed by a digit" },
+      { 42, "an underscore in a literal must be followed by a digit" },
       { -1, NULL }
    };
    expect_errors(expect);
@@ -7824,6 +7826,18 @@ START_TEST(test_issue1718)
 }
 END_TEST
 
+START_TEST(test_names10)
+{
+   input_from_file(TESTDIR "/parse/names10.vhd");
+
+   parse_and_check(T_ENTITY, T_ARCH);
+
+   fail_unless(parse() == NULL);
+
+   fail_if_errors();
+}
+END_TEST
+
 Suite *get_parse_tests(void)
 {
    Suite *s = suite_create("parse");
@@ -8036,6 +8050,7 @@ Suite *get_parse_tests(void)
    tcase_add_test(tc_core, test_visibility13);
    tcase_add_test(tc_core, test_issue1692);
    tcase_add_test(tc_core, test_issue1718);
+   tcase_add_test(tc_core, test_names10);
    suite_add_tcase(s, tc_core);
 
    return s;

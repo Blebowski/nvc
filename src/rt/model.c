@@ -1135,7 +1135,7 @@ static rt_value_t alloc_value(rt_model_t *m, rt_nexus_t *n)
 static void free_value(rt_nexus_t *n, rt_value_t v)
 {
    const size_t valuesz = n->width * n->size;
-   if (valuesz > sizeof(rt_value_t)) {
+   if (valuesz > sizeof(rt_value_t) && v.ext != NULL) {
       *(void **)v.ext = n->free_value;
       n->free_value = v.ext;
    }
@@ -3087,6 +3087,11 @@ static void update_pseudo_source(rt_model_t *m, rt_source_t *src)
       src->disconnected = !(n->flags & NET_F_FORCED);
    }
 
+   if (src->tag == SOURCE_DEPOSIT && (n->flags & NET_F_FORCED)) {
+      src->disconnected = 1;
+      return;
+   }
+
    update_driving(m, n, false);
 }
 
@@ -3459,13 +3464,13 @@ static inline void check_delay(int64_t delay)
    }
 }
 
-void force_signal(rt_model_t *m, rt_signal_t *s, const void *values,
-                  int offset, size_t count)
+void sched_force(rt_model_t *m, rt_signal_t *s, const void *values,
+                 int offset, size_t count)
 {
    RT_LOCK(s->lock);
 
-   TRACE("force signal %s+%d to %s", istr(tree_ident(s->where)), offset,
-         fmt_values(values, count));
+   TRACE("schedule force signal %s+%d to %s", istr(tree_ident(s->where)),
+         offset, fmt_values(values, count));
 
    assert(m->can_create_delta);
 
@@ -3497,11 +3502,11 @@ void force_signal(rt_model_t *m, rt_signal_t *s, const void *values,
    }
 }
 
-void release_signal(rt_model_t *m, rt_signal_t *s, int offset, size_t count)
+void sched_release(rt_model_t *m, rt_signal_t *s, int offset, size_t count)
 {
    RT_LOCK(s->lock);
 
-   TRACE("release signal %s+%d", istr(tree_ident(s->where)), offset);
+   TRACE("schedule release signal %s+%d", istr(tree_ident(s->where)), offset);
 
    assert(m->can_create_delta);
 
@@ -3514,6 +3519,66 @@ void release_signal(rt_model_t *m, rt_signal_t *s, int offset, size_t count)
 
       rt_source_t *src = get_pseudo_source(m, n, SOURCE_FORCING);
       deltaq_insert_pseudo_source(m, 0, src);
+   }
+}
+
+void force_signal(rt_model_t *m, rt_signal_t *s, const void *values,
+                  int offset, size_t count)
+{
+   RT_LOCK(s->lock);
+
+   TRACE("force signal %s+%d to %s", istr(tree_ident(s->where)), offset,
+         fmt_values(values, count));
+
+   rt_nexus_t *n = split_nexus(m, s, offset, count);
+   const char *vptr = values;
+   for (; count > 0; n = n->chain) {
+      count -= n->width;
+      assert(count >= 0);
+
+      n->flags |= NET_F_FORCED;
+
+      rt_source_t *src = get_pseudo_source(m, n, SOURCE_FORCING);
+      copy_value_ptr(n, &(src->u.pseudo.waveforms.value), vptr);
+      src->u.pseudo.waveforms.when = m->now;
+      src->disconnected = 0;
+
+      update_driving(m, n, true);
+      if (n->flags & NET_F_EFFECTIVE)
+         calculate_effective_value(m, n);
+
+      vptr += n->width * n->size;
+   }
+}
+
+void release_signal(rt_model_t *m, rt_signal_t *s, int offset, size_t count,
+                    release_mode_t mode)
+{
+   RT_LOCK(s->lock);
+
+   TRACE("release signal %s+%d", istr(tree_ident(s->where)), offset);
+
+   rt_nexus_t *n = split_nexus(m, s, offset, count);
+   for (; count > 0; n = n->chain) {
+      count -= n->width;
+      assert(count >= 0);
+
+      n->flags &= ~NET_F_FORCED;
+
+      rt_source_t *src = get_pseudo_source(m, n, SOURCE_FORCING);
+      src->disconnected = 1;
+
+      switch (mode) {
+      case RELEASE_RECOMPUTE:
+         update_driving(m, n, true);
+         if (n->flags & NET_F_EFFECTIVE)
+            calculate_effective_value(m, n);
+         break;
+      case RELEASE_RETAIN:
+         break;
+      default:
+         should_not_reach_here();
+      }
    }
 }
 
@@ -3542,6 +3607,11 @@ void deposit_signal(rt_model_t *m, rt_signal_t *s, const void *values,
       unsigned char *last = nexus_last_value(n);
 
       const size_t valuesz = n->size * n->width;
+
+      if (n->flags & NET_F_FORCED) {
+         vptr += valuesz;
+         continue;
+      }
 
       if (!cmp_bytes(eff, vptr, valuesz)) {
          copy2(last, eff, vptr, valuesz);
@@ -4642,12 +4712,41 @@ void x_disconnect(sig_shared_t *ss, uint32_t offset, int32_t count,
    }
 }
 
-void x_force(sig_shared_t *ss, uint32_t offset, int32_t count, void *values)
+void x_sched_force(sig_shared_t *ss, uint32_t offset, int32_t count,
+                   void *values)
 {
    rt_signal_t *s = container_of(ss, rt_signal_t, shared);
 
-   TRACE("force signal %s+%d value=%s count=%d", istr(tree_ident(s->where)),
-         offset, fmt_values(values, count), count);
+   TRACE("schedule force signal %s+%d value=%s count=%d",
+         istr(tree_ident(s->where)), offset, fmt_values(values, count), count);
+
+   rt_proc_t *proc = get_active_proc();
+   rt_model_t *m = get_model();
+
+   check_postponed(0, proc);
+
+   sched_force(m, s, values, offset, count);
+}
+
+void x_sched_release(sig_shared_t *ss, uint32_t offset, int32_t count)
+{
+   rt_signal_t *s = container_of(ss, rt_signal_t, shared);
+
+   TRACE("schedule release signal %s+%d count=%d",
+         istr(tree_ident(s->where)), offset, count);
+
+   rt_proc_t *proc = get_active_proc();
+   rt_model_t *m = get_model();
+
+   check_postponed(0, proc);
+
+   sched_release(m, s, offset, count);
+}
+
+void x_force_signal(sig_shared_t *ss, uint32_t offset, int32_t count,
+                    void *values)
+{
+   rt_signal_t *s = container_of(ss, rt_signal_t, shared);
 
    rt_proc_t *proc = get_active_proc();
    rt_model_t *m = get_model();
@@ -4657,19 +4756,17 @@ void x_force(sig_shared_t *ss, uint32_t offset, int32_t count, void *values)
    force_signal(m, s, values, offset, count);
 }
 
-void x_release(sig_shared_t *ss, uint32_t offset, int32_t count)
+void x_release_signal(sig_shared_t *ss, uint32_t offset, int32_t count,
+                      release_mode_t mode)
 {
    rt_signal_t *s = container_of(ss, rt_signal_t, shared);
-
-   TRACE("release signal %s+%d count=%d", istr(tree_ident(s->where)),
-         offset, count);
 
    rt_proc_t *proc = get_active_proc();
    rt_model_t *m = get_model();
 
    check_postponed(0, proc);
 
-   release_signal(m, s, offset, count);
+   release_signal(m, s, offset, count, mode);
 }
 
 void x_deposit_signal(sig_shared_t *ss, uint32_t offset, int32_t count,
@@ -4721,6 +4818,7 @@ void x_put_driver(sig_shared_t *ss, uint32_t offset, int32_t count,
       copy_value_ptr(n, &d->u.driver.waveforms.value, vptr);
 
       d->u.driver.waveforms.when = m->now;
+      n->active_delta = m->iteration;
 
       calculate_driving_value(m, n);
 
@@ -4874,10 +4972,15 @@ void x_add_trigger(void *ptr)
    obj->trigger = ptr;
 }
 
-void x_instance_name(attr_kind_t kind, text_buf_t *tb)
+void x_instance_name(attr_kind_t kind, unsigned hops, text_buf_t *tb)
 {
    rt_model_t *m = get_model();
    rt_scope_t *s = get_active_scope(m);
+
+   for (unsigned i = 0; i < hops; i++) {
+      assert(s->parent != NULL);
+      s = s->parent;
+   }
 
    switch (kind) {
    case ATTR_INSTANCE_NAME:

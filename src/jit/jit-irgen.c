@@ -179,7 +179,7 @@ static jit_value_t jit_value_from_exit(jit_exit_t exit)
 static jit_ir_t *irgen_append(jit_irgen_t *g)
 {
    if (g->func->nirs == g->bufsz) {
-      g->bufsz = MAX(g->bufsz * 2, 1024);
+      g->bufsz = MAX(g->bufsz * 2, 256);
       g->func->irbuf = xrealloc_array(g->func->irbuf, g->bufsz,
                                       sizeof(jit_ir_t));
    }
@@ -916,9 +916,12 @@ static jit_value_t irgen_sign_extend(jit_irgen_t *g, jit_value_t value,
    assert(size >= 0 && size <= 64);
 
    if (size < 64) {
+      // The input may be the register of a live MIR value
+      jit_value_t result = irgen_alloc_temp(g);
       jit_value_t shift = jit_value_from_int64(64 - size);
-      j_shl(g, value, value, shift);
-      j_asr(g, value, value, shift);
+      j_shl(g, result, value, shift);
+      j_asr(g, result, result, shift);
+      return result;
    }
 
    return value;
@@ -2289,9 +2292,8 @@ static void irgen_op_cast(jit_irgen_t *g, mir_value_t n)
    else if (result_kind == MIR_TYPE_VEC4 || result_kind == MIR_TYPE_VEC2) {
       mir_type_t arg_type = mir_get_type(g->mu, arg);
 
-      const mir_class_t arg_class = mir_get_class(g->mu, arg_type);
       jit_value_t abits = irgen_get_value(g, arg), bbits;
-      if (arg_class == MIR_TYPE_VEC4)
+      if (mir_is(g->mu, arg, MIR_TYPE_VEC4))
          bbits = irgen_get_slot(g, arg, 1);
       else
          bbits = jit_value_from_int64(0);
@@ -2300,7 +2302,12 @@ static void irgen_op_cast(jit_irgen_t *g, mir_value_t n)
 
       bool arg_signed;
       int arg_size;
-      if (arg_class == MIR_TYPE_INT) {
+      if (mir_is_null(arg_type)) {
+         // Untyped integer constant
+         arg_signed = true;
+         arg_size = 64;
+      }
+      else if (mir_get_class(g->mu, arg_type) == MIR_TYPE_INT) {
          const mir_repr_t repr = mir_get_repr(g->mu, arg_type);
          arg_signed = irgen_repr_signed(repr);
          arg_size = irgen_repr_bits(repr);
@@ -2343,7 +2350,7 @@ static void irgen_op_cast(jit_irgen_t *g, mir_value_t n)
             j_and(g, abits, abits, irgen_vector_mask(result_size));
 
             jit_value_t btmp = irgen_alloc_temp(g);
-            if (arg_class == MIR_TYPE_VEC4) {
+            if (mir_is(g->mu, arg, MIR_TYPE_VEC4)) {
                bbits = irgen_sign_extend(g, bbits, arg_size);
                j_and(g, btmp, bbits, irgen_vector_mask(result_size));
             }
@@ -3575,7 +3582,7 @@ static void irgen_op_disconnect(jit_irgen_t *g, mir_value_t n)
    macro_exit(g, JIT_EXIT_DISCONNECT);
 }
 
-static void irgen_op_force(jit_irgen_t *g, mir_value_t n)
+static void irgen_op_force(jit_irgen_t *g, mir_value_t n, jit_exit_t exit)
 {
    jit_value_t shared = irgen_get_arg_slot(g, n, 0, 0);
    jit_value_t offset = irgen_get_arg_slot(g, n, 0, 1);
@@ -3590,10 +3597,10 @@ static void irgen_op_force(jit_irgen_t *g, mir_value_t n)
    j_send(g, 3, value);
    j_send(g, 4, scalar);
 
-   macro_exit(g, JIT_EXIT_FORCE);
+   macro_exit(g, exit);
 }
 
-static void irgen_op_release(jit_irgen_t *g, mir_value_t n)
+static void irgen_op_sched_release(jit_irgen_t *g, mir_value_t n)
 {
    jit_value_t shared = irgen_get_arg_slot(g, n, 0, 0);
    jit_value_t offset = irgen_get_arg_slot(g, n, 0, 1);
@@ -3603,7 +3610,22 @@ static void irgen_op_release(jit_irgen_t *g, mir_value_t n)
    j_send(g, 1, offset);
    j_send(g, 2, count);
 
-   macro_exit(g, JIT_EXIT_RELEASE);
+   macro_exit(g, JIT_EXIT_SCHED_RELEASE);
+}
+
+static void irgen_op_release_signal(jit_irgen_t *g, mir_value_t n)
+{
+   jit_value_t shared = irgen_get_arg_slot(g, n, 0, 0);
+   jit_value_t offset = irgen_get_arg_slot(g, n, 0, 1);
+   jit_value_t count  = irgen_get_arg(g, n, 1);
+   jit_value_t mode = jit_value_from_int64(irgen_get_enum(g, n, 2));
+
+   j_send(g, 0, shared);
+   j_send(g, 1, offset);
+   j_send(g, 2, count);
+   j_send(g, 3, mode);
+
+   macro_exit(g, JIT_EXIT_RELEASE_SIGNAL);
 }
 
 static void irgen_op_deposit_signal(jit_irgen_t *g, mir_value_t n)
@@ -4024,7 +4046,11 @@ static void irgen_op_instance_name(jit_irgen_t *g, mir_value_t n)
 static void irgen_op_bind_external(jit_irgen_t *g, mir_value_t n)
 {
    jit_value_t locus = irgen_get_arg(g, n, 0);
-   jit_handle_t handle = irgen_get_handle(g, n, 1);
+   mir_value_t scope = mir_get_arg(g->mu, n, 1);
+
+   jit_handle_t handle = JIT_HANDLE_INVALID;
+   if (!mir_is_null(scope))
+      handle = irgen_get_handle(g, n, 1);
 
    j_send(g, 0, locus);
    j_send(g, 1, jit_value_from_handle(handle));
@@ -4546,6 +4572,7 @@ static void irgen_op_unary(jit_irgen_t *g, mir_value_t n)
          [MIR_VEC_BIT_NOT] = JIT_VEC_NOT,
          [MIR_VEC_BIT_AND] = JIT_VEC_AND1,
          [MIR_VEC_BIT_OR] = JIT_VEC_OR1,
+         [MIR_VEC_BIT_XOR] = JIT_VEC_XOR1,
          [MIR_VEC_LOG_NOT] = JIT_VEC_LOG_NOT,
          [MIR_VEC_SUB] = JIT_VEC_NEGATE,
       };
@@ -5129,11 +5156,17 @@ static void irgen_block(jit_irgen_t *g, mir_block_t block)
       case MIR_OP_DISCONNECT:
          irgen_op_disconnect(g, n);
          break;
-      case MIR_OP_FORCE:
-         irgen_op_force(g, n);
+      case MIR_OP_SCHED_FORCE:
+         irgen_op_force(g, n, JIT_EXIT_SCHED_FORCE);
          break;
-      case MIR_OP_RELEASE:
-         irgen_op_release(g, n);
+      case MIR_OP_SCHED_RELEASE:
+         irgen_op_sched_release(g, n);
+         break;
+      case MIR_OP_FORCE_SIGNAL:
+         irgen_op_force(g, n, JIT_EXIT_FORCE_SIGNAL);
+         break;
+      case MIR_OP_RELEASE_SIGNAL:
+         irgen_op_release_signal(g, n);
          break;
       case MIR_OP_DEPOSIT_SIGNAL:
          irgen_op_deposit_signal(g, n);
@@ -5791,6 +5824,9 @@ void jit_irgen(jit_func_t *f, mir_unit_t *mu)
       jit_do_dce(f);
       jit_delete_nops(f);
    }
+
+   if (f->nirs < g->bufsz / 2)
+      f->irbuf = xrealloc_array(f->irbuf, MAX(f->nirs, 1), sizeof(jit_ir_t));
 
    // Function can be executed immediately after this store
    store_release(&(f->state), JIT_FUNC_READY);

@@ -7,11 +7,24 @@
   headers (from @gsmecher).
 - Environment variables with braces like `{ENV}` are now supported in
   the analysis `-f` file list (from @mak-gitdev).
+- Array aggregates with a non-locally static choice and an `others`
+  choice are now accepted with `--relaxed` (#1637).
 - `process(all)` sensitivity list construction now correctly checks
   all nested subprograms instead of only procedures (#1721).
 - new `--notimingchecks` option disables VHDL Vital and Verilog timing
   checks.
 - Several other minor bugs were resolved (#1678, #1718, #1685).
+- Signed integral operands of Verilog expressions mixed with real
+  operands are now converted to real as signed values.
+- Fixed a JIT bug where sign extension of a Verilog vector could
+  corrupt the value used by later expressions.
+- Added support for Verilog `force` and `release` statements and partial
+  support for deprecated procedural `assign` and `deassign` (#1676).
+- Fixed a crash when a Verilog user function call or cast is used as a
+  system task argument.
+- Various fixes and improvements to Cobertura coverage export (#1684).
+- Several other minor bugs were resolved (#1678, #1718, #1685, #1726,
+  #1730, #1722, #1724, #1764, #1770).
 
 ## Version 1.23.1 - 2026-10-28
 - Fixed a crash after a severity `failure` assertion failure during

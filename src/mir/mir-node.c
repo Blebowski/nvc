@@ -20,16 +20,13 @@
 #include "mir/mir-node.h"
 #include "mir/mir-structs.h"
 #include "mir/mir-priv.h"
+#include "rt/defs.h"
 
 #include <assert.h>
 #include <limits.h>
 #include <stdarg.h>
 #include <string.h>
 #include <stdlib.h>
-
-#define SMALL_CONST_BIAS (1 << (_MIR_ID_BITS - 1))
-#define SMALL_CONST_MIN  (-SMALL_CONST_BIAS)
-#define SMALL_CONST_MAX  (SMALL_CONST_BIAS - 1)
 
 block_data_t *mir_block_data(mir_unit_t *mu, mir_block_t block)
 {
@@ -291,31 +288,42 @@ static node_data_t *mir_alloc_node(mir_unit_t *mu)
 {
    assert(!mir_is_null(mu->cursor.block));
 
-   node_data_t *n;
    block_data_t *bd = mir_block_data(mu, mu->cursor.block);
+   if (mu->cursor.pos < bd->num_nodes) {
+      node_data_t *n = &(mu->nodes[bd->nodes[mu->cursor.pos]]);
+      if (n->op == _MIR_DELETED_OP) {
+         mu->cursor.pos++;
+         return n;
+      }
+   }
+
+   if (bd->num_nodes == bd->max_nodes) {
+      bd->max_nodes = MAX(4, bd->num_nodes * 2);
+      bd->nodes = xrealloc_array(bd->nodes, bd->max_nodes,
+                                 sizeof(node_id_t));
+   }
+
+   if (mu->num_nodes == mu->max_nodes) {
+      mu->max_nodes = MAX(8, mu->num_nodes * 2);
+      mu->nodes = xrealloc_array(mu->nodes, mu->max_nodes,
+                                 sizeof(node_data_t));
+   }
+
+   const node_id_t id = mu->num_nodes++;
    if (mu->cursor.pos >= bd->num_nodes) {
-      // Append new node
-      if (bd->num_nodes == bd->max_nodes) {
-         bd->max_nodes = MAX(4, bd->num_nodes * 2);
-         bd->nodes = xrealloc_array(bd->nodes, bd->max_nodes,
-                                    sizeof(node_id_t));
-      }
-
-      if (mu->num_nodes == mu->max_nodes) {
-         mu->max_nodes = MAX(8, mu->num_nodes * 2);
-         mu->nodes = xrealloc_array(mu->nodes, mu->max_nodes,
-                                    sizeof(node_data_t));
-      }
-
-      bd->nodes[bd->num_nodes++] = mu->num_nodes;
-      n = &(mu->nodes[mu->num_nodes++]);
+      bd->nodes[bd->num_nodes++] = id;
+      if (mu->cursor.pos != MIR_APPEND)
+         mu->cursor.pos = bd->num_nodes;
    }
    else {
-      n = &(mu->nodes[bd->nodes[mu->cursor.pos]]);
-      assert(n->op == _MIR_DELETED_OP);
+      memmove(bd->nodes + mu->cursor.pos + 1,
+              bd->nodes + mu->cursor.pos,
+              (bd->num_nodes - mu->cursor.pos) * sizeof(node_id_t));
+      bd->nodes[mu->cursor.pos++] = id;
+      bd->num_nodes++;
    }
 
-   return n;
+   return &(mu->nodes[id]);
 }
 
 static size_t mir_spill_args(mir_unit_t *mu, unsigned num)
@@ -1123,8 +1131,11 @@ static mir_value_t mir_build_arith(mir_unit_t *mu, mir_op_t op, mir_type_t type,
    mir_value_t result;
    if (mir_is_null(locus))
       result = mir_build_2(mu, op, type, stamp, left, right);
-   else
-      result = mir_build_3(mu, op, type, stamp, left, right, locus);
+   else {
+      // Trapping variants clamp to full type range
+      mir_stamp_t clamped = mir_stamp_clamp(mu, type, stamp);
+      result = mir_build_3(mu, op, type, clamped, left, right, locus);
+   }
 
 #ifdef DEBUG
    switch (mir_get_class(mu, type)) {
@@ -2691,23 +2702,47 @@ mir_value_t mir_build_driving_value(mir_unit_t *mu, mir_value_t signal,
    return result;
 }
 
-void mir_build_force(mir_unit_t *mu, mir_value_t target, mir_value_t count,
-                     mir_value_t values)
+void mir_build_sched_force(mir_unit_t *mu, mir_value_t target,
+                           mir_value_t count, mir_value_t values)
 {
-   mir_build_3(mu, MIR_OP_FORCE, MIR_NULL_TYPE, MIR_NULL_STAMP,
+   mir_build_3(mu, MIR_OP_SCHED_FORCE, MIR_NULL_TYPE, MIR_NULL_STAMP,
                target, count, values);
 
    MIR_ASSERT(mir_is_signal(mu, target), "force target is not signal");
    MIR_ASSERT(mir_is_offset(mu, count), "force count is not offset type");
 }
 
-void mir_build_release(mir_unit_t *mu, mir_value_t target, mir_value_t count)
+void mir_build_sched_release(mir_unit_t *mu, mir_value_t target,
+                             mir_value_t count)
 {
-   mir_build_2(mu, MIR_OP_RELEASE, MIR_NULL_TYPE, MIR_NULL_STAMP,
+   mir_build_2(mu, MIR_OP_SCHED_RELEASE, MIR_NULL_TYPE, MIR_NULL_STAMP,
                target, count);
 
    MIR_ASSERT(mir_is_signal(mu, target), "release target is not signal");
    MIR_ASSERT(mir_is_offset(mu, count), "release net count is not offset type");
+}
+
+void mir_build_force_signal(mir_unit_t *mu, mir_value_t target,
+                            mir_value_t count, mir_value_t values)
+{
+   mir_build_3(mu, MIR_OP_FORCE_SIGNAL, MIR_NULL_TYPE, MIR_NULL_STAMP,
+               target, count, values);
+
+   MIR_ASSERT(mir_is_signal(mu, target), "force target is not signal");
+   MIR_ASSERT(mir_is_offset(mu, count), "force count is not offset type");
+}
+
+void mir_build_release_signal(mir_unit_t *mu, mir_value_t target,
+                              mir_value_t count, mir_value_t mode)
+{
+   mir_build_3(mu, MIR_OP_RELEASE_SIGNAL, MIR_NULL_TYPE, MIR_NULL_STAMP,
+               target, count, mode);
+
+   MIR_ASSERT(mir_is_signal(mu, target), "release target is not signal");
+   MIR_ASSERT(mir_is_offset(mu, count), "release net count is not offset type");
+   MIR_ASSERT(mode.tag == MIR_TAG_ENUM, "release mode is not an enum");
+   MIR_ASSERT(mode.id == RELEASE_RECOMPUTE || mode.id == RELEASE_RETAIN,
+              "invalid release mode");
 }
 
 void mir_build_disconnect(mir_unit_t *mu, mir_value_t target, mir_value_t count,
@@ -3136,7 +3171,10 @@ mir_value_t mir_build_bind_external(mir_unit_t *mu, mir_value_t locus,
                                     int nargs)
 {
    mir_type_t pointer = mir_get_var_pointer(mu, type);
-   mir_value_t link = mir_add_linkage(mu, scope);
+
+   mir_value_t link = MIR_NULL_VALUE;
+   if (scope != NULL)
+      link = mir_add_linkage(mu, scope);
 
    node_data_t *n = mir_add_node(mu, MIR_OP_BIND_EXTERNAL, pointer, stamp,
                                  nargs + 2);
@@ -3358,14 +3396,17 @@ void mir_build_tcheck(mir_unit_t *mu, mir_value_t stamp,
               "locus argument to report must be a debug locus");
 }
 
-mir_value_t mir_build_instance_name(mir_unit_t *mu, mir_value_t kind)
+mir_value_t mir_build_instance_name(mir_unit_t *mu, mir_value_t kind,
+                                    mir_value_t hops)
 {
    mir_type_t type = mir_string_type(mu);
-   mir_value_t result = mir_build_1(mu, MIR_OP_INSTANCE_NAME, type,
-                                    MIR_NULL_STAMP, kind);
+   mir_value_t result = mir_build_2(mu, MIR_OP_INSTANCE_NAME, type,
+                                    MIR_NULL_STAMP, kind, hops);
 
    MIR_ASSERT(mir_is_offset(mu, kind),
               "kind argument to instance name must be offset");
+   MIR_ASSERT(mir_is_offset(mu, hops),
+              "hops argument to instance name must be offset");
 
    return result;
 }

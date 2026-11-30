@@ -1563,19 +1563,72 @@ static vcode_reg_t lower_name_attr(lower_unit_t *lu, tree_t decl,
       fatal_at(tree_loc(decl), "cannot get hierachical name");
    }
 
-   ident_t var_name =
-      well_known(which == ATTR_PATH_NAME ? W_PATH_NAME : W_INSTANCE_NAME);
-
-   int hops = 0;
-   vcode_var_t var = lower_search_vcode_obj(var_name, scope, &hops);
-   assert(var != VCODE_INVALID_VAR);
-
    vcode_reg_t array_reg;
-   if (hops + extra_hops == 0)
-      array_reg = emit_load(var);
-   else {
-      vcode_reg_t ptr_reg = emit_var_upref(hops + extra_hops, var);
-      array_reg = emit_load_indirect(ptr_reg);
+   lower_unit_t *base = scope;
+   while (base != NULL) {
+      if (base->container == NULL) {
+         base = base->parent;
+         continue;
+      }
+
+      const tree_kind_t kind = tree_kind(base->container);
+      if (kind == T_BLOCK || kind == T_PROT_BODY || kind == T_PACKAGE
+          || kind == T_PACK_BODY || kind == T_PACK_INST)
+         break;
+      base = base->parent;
+   }
+
+   if (base == NULL)
+      fatal_at(tree_loc(decl), "cannot find scope for hierarchical name");
+
+   switch (tree_kind(base->container)) {
+   case T_BLOCK:
+      {
+         int hops = 0;
+         for (lower_unit_t *it = lu; it != base; it = it->parent) {
+            assert(it != NULL);
+            if (it->container != NULL && tree_kind(it->container) == T_BLOCK)
+               hops++;
+         }
+
+         vcode_reg_t kind_reg = emit_const(vtype_offset(), which);
+         vcode_reg_t hops_reg = emit_const(vtype_offset(), hops);
+         array_reg = emit_instance_name(kind_reg, hops_reg);
+      }
+      break;
+
+   case T_PROT_BODY:
+      {
+         ident_t var_name = well_known(which == ATTR_PATH_NAME
+                                       ? W_PATH_NAME : W_INSTANCE_NAME);
+         int hops;
+         vcode_var_t var = lower_search_vcode_obj(var_name, scope, &hops);
+         assert(var != VCODE_INVALID_VAR);
+
+         if (hops + extra_hops == 0)
+            array_reg = emit_load(var);
+         else {
+            vcode_reg_t ptr_reg = emit_var_upref(hops + extra_hops, var);
+            array_reg = emit_load_indirect(ptr_reg);
+         }
+      }
+      break;
+
+   case T_PACKAGE:
+   case T_PACK_BODY:
+   case T_PACK_INST:
+      {
+         LOCAL_TEXT_BUF prefix = tb_new();
+         tb_append(prefix, ':');
+         tb_istr(prefix, tree_ident(primary_unit_of(base->container)));
+         tb_replace(prefix, '.', ':');
+         tb_downcase(prefix);
+         array_reg = lower_wrap_string(tb_get(prefix));
+      }
+      break;
+
+   default:
+      should_not_reach_here();
    }
 
    if (tb_len(tb) == 0)
@@ -1849,49 +1902,6 @@ static void lower_logic_expr_coverage(lower_unit_t *lu, cover_obj_t item,
    }
 }
 
-static bool lower_side_effect_free(tree_t expr)
-{
-   // True if expression is side-effect free with no function calls
-   switch (tree_kind(expr)) {
-   case T_REF:
-   case T_LITERAL:
-   case T_STRING:
-      return true;
-   case T_FCALL:
-      {
-         const subprogram_kind_t kind = tree_subkind(tree_ref(expr));
-         if (kind == S_DIV || kind == S_DIV_PR || kind == S_DIV_RI
-             || kind == S_REM || kind == S_MOD)
-            return false;
-         else if (kind == S_USER || !is_open_coded_builtin(kind))
-            return false;
-
-         const int nparams = tree_params(expr);
-         for (int i = 0; i < nparams; i++) {
-            if (!lower_side_effect_free(tree_value(tree_param(expr, i))))
-               return false;
-         }
-
-         return true;
-      }
-      break;
-   case T_RECORD_REF:
-   case T_QUALIFIED:
-   case T_TYPE_CONV:
-      return lower_side_effect_free(tree_value(expr));
-   case T_ATTR_REF:
-      {
-         const attr_kind_t kind = tree_subkind(expr);
-         if (kind == ATTR_EVENT || kind == ATTR_ACTIVE)
-            return lower_side_effect_free(tree_name(expr));
-         else
-            return false;
-      }
-   default:
-      return false;
-   }
-}
-
 static vcode_var_t lower_temp_var(lower_unit_t *lu, const char *prefix,
                                   vcode_type_t vtype)
 {
@@ -1956,7 +1966,7 @@ static vcode_reg_t lower_short_circuit(lower_unit_t *lu, tree_t fcall,
       }
    }
 
-   if (lower_side_effect_free(tree_value(tree_param(fcall, 1)))) {
+   if (vhdl_is_side_effect_free(tree_value(tree_param(fcall, 1)))) {
       vcode_reg_t r1 = lower_subprogram_arg(lu, fcall, 1, VCODE_INVALID_REG);
       switch (builtin) {
       case S_SCALAR_AND:  return emit_and(r0, r1);
@@ -2550,7 +2560,7 @@ static vcode_reg_t lower_logical(lower_unit_t *lu, tree_t t, int *nth,
 
    vcode_reg_t r0 = lower_logical(lu, p0, nth, gs);
 
-   if (vhdl_is_short_circuit(kind) && !lower_side_effect_free(p1)) {
+   if (vhdl_is_short_circuit(kind) && !vhdl_is_side_effect_free(p1)) {
       vcode_block_t arg1_bb = emit_block();
       vcode_block_t after_bb = emit_block();
 
@@ -3270,13 +3280,17 @@ static vcode_reg_t lower_external_name(lower_unit_t *lu, tree_t ref)
       vtype = lower_type(base);
 
    ident_t scope;
+   vunit_kind_t scope_kind;
    for (vcode_unit_t vu = lu->vunit;; vu = vcode_unit_context(vu)) {
       scope = vcode_unit_name(vu);
 
-      const vunit_kind_t kind = vcode_unit_kind(vu);
-      if (kind == VCODE_UNIT_PACKAGE || kind == VCODE_UNIT_INSTANCE)
+      scope_kind = vcode_unit_kind(vu);
+      if (scope_kind == VCODE_UNIT_PACKAGE || scope_kind == VCODE_UNIT_INSTANCE)
          break;
    }
+
+   if (scope_kind == VCODE_UNIT_INSTANCE)
+      scope = NULL;   // Resolve from the active instance at runtime
 
    int hops = 0;
    vcode_var_t var = lower_search_vcode_obj(ref, lu, &hops);
@@ -5774,8 +5788,8 @@ static void lower_assert(lower_unit_t *lu, tree_t stmt, gen_stack_t *gs)
    // If evaluating the message or severity expressions can have side
    // effects then branch to a new block
    const bool has_side_effects =
-      (message != NULL && !lower_side_effect_free(message))
-      || (severity != NULL && !lower_side_effect_free(severity));
+      (message != NULL && !vhdl_is_side_effect_free(message))
+      || (severity != NULL && !vhdl_is_side_effect_free(severity));
 
    if (has_side_effects) {
       fail_bb = emit_block();
@@ -11605,12 +11619,16 @@ static void lower_port_map(lower_unit_t *lu, tree_t block, tree_t map,
       assert(value_reg == VCODE_INVALID_REG);
 
       tree_t p0 = tree_value(value);
-      value_reg = lower_lvalue(lu, p0);
+      if (lower_is_signal_ref(p0)) {
+         value_reg = lower_lvalue(lu, p0);
 
-      if (lower_is_trivial_conversion(value))
-         value = p0;
+         if (lower_is_trivial_conversion(value))
+            value = p0;
+         else
+            in_conv = value = p0;
+      }
       else
-         in_conv = value = p0;
+         value_reg = lower_rvalue(lu, value);
    }
 
    tree_t out_conv = NULL;
@@ -12473,45 +12491,6 @@ static bool lower_push_package_scope(tree_t pack)
    return false;
 }
 
-static void lower_cache_instance_name(lower_unit_t *lu, attr_kind_t which)
-{
-   ident_t name =
-      well_known(which == ATTR_INSTANCE_NAME ? W_INSTANCE_NAME : W_PATH_NAME);
-
-   vcode_stamp_t vchar = vtype_char();
-   vcode_stamp_t vstamp = vstamp_char();
-   vcode_type_t vstring = vtype_uarray(1, vchar);
-   vcode_var_t var = emit_var(vstring, vstamp, name, VAR_CONST);
-
-   switch (tree_kind(lu->container)) {
-   case T_BLOCK:
-      {
-         vcode_reg_t kind_reg = emit_const(vtype_offset(), which);
-         vcode_reg_t str_reg = emit_instance_name(kind_reg);
-         emit_store(str_reg, var);
-      }
-      break;
-   case T_PACKAGE:
-   case T_PACK_BODY:
-   case T_PACK_INST:
-      {
-         LOCAL_TEXT_BUF tb = tb_new();
-         tb_append(tb, ':');
-         tb_istr(tb, tree_ident(primary_unit_of(lu->container)));
-         tb_replace(tb, '.', ':');
-         tb_downcase(tb);
-
-         vcode_reg_t str_reg = lower_wrap_string(tb_get(tb));
-         emit_store(str_reg, var);
-      }
-      break;
-   default:
-      should_not_reach_here();
-   }
-
-   lower_put_vcode_obj(name, var, lu);
-}
-
 static void lower_pack_body(lower_unit_t *lu, object_t *obj)
 {
    tree_t body = tree_from_object(obj);
@@ -12525,12 +12504,6 @@ static void lower_pack_body(lower_unit_t *lu, object_t *obj)
 
    tree_global_flags_t gflags = tree_global_flags(body);
    gflags |= tree_global_flags(pack);
-
-   if (gflags & TREE_GF_INSTANCE_NAME)
-      lower_cache_instance_name(lu, ATTR_INSTANCE_NAME);
-
-   if (gflags & TREE_GF_PATH_NAME)
-      lower_cache_instance_name(lu, ATTR_PATH_NAME);
 
    if (gflags & TREE_GF_EXTERNAL_NAME) {
       tree_visit_only(pack, lower_external_name_cache, lu, T_EXTERNAL_NAME);
@@ -12561,12 +12534,6 @@ static void lower_package(lower_unit_t *lu, object_t *obj)
    };
 
    const tree_global_flags_t gflags = tree_global_flags(pack);
-
-   if (gflags & TREE_GF_INSTANCE_NAME)
-      lower_cache_instance_name(lu, ATTR_INSTANCE_NAME);
-
-   if (gflags & TREE_GF_PATH_NAME)
-      lower_cache_instance_name(lu, ATTR_PATH_NAME);
 
    if (gflags & TREE_GF_EXTERNAL_NAME)
       tree_visit_only(pack, lower_external_name_cache, lu, T_EXTERNAL_NAME);
@@ -12830,12 +12797,6 @@ lower_unit_t *lower_instance(unit_registry_t *ur, lower_unit_t *parent,
    tree_global_flags_t gflags = tree_global_flags(unit);
    if (primary != NULL)
       gflags |= tree_global_flags(primary);
-
-   if (gflags & TREE_GF_INSTANCE_NAME)
-      lower_cache_instance_name(lu, ATTR_INSTANCE_NAME);
-
-   if (gflags & TREE_GF_PATH_NAME)
-      lower_cache_instance_name(lu, ATTR_PATH_NAME);
 
    if (gflags & TREE_GF_EXTERNAL_NAME)
       tree_visit_only(block, lower_external_name_cache, lu, T_EXTERNAL_NAME);
