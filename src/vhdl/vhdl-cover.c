@@ -857,7 +857,8 @@ static void ignore_from_pragmas(vhdl_cover_t *g, tree_t unit)
    }
 }
 
-void vhdl_cover_block(tree_t block, cover_data_t *db, cover_obj_t cs)
+void vhdl_cover_block(tree_t block, tree_t unit, cover_data_t *db,
+                      cover_obj_t cs)
 {
    assert(tree_kind(block) == T_BLOCK);
 
@@ -873,13 +874,9 @@ void vhdl_cover_block(tree_t block, cover_data_t *db, cover_obj_t cs)
    assert(tree_kind(hier) == T_HIER);
 
    int nstmts = tree_stmts(block);
-   tree_t unit = tree_ref(hier);
 
-   ignore_from_pragmas(&g, unit);
-
-   tree_t container = tree_container(unit);
-   if (container != unit)
-      ignore_from_pragmas(&g, container);
+   if (unit != NULL)
+      ignore_from_pragmas(&g, unit);
 
    lazy_cscope_t lcs = { NULL, cs, block };
 

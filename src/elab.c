@@ -73,6 +73,7 @@ typedef struct _elab_ctx {
    rt_scope_t       *scope;
    mem_pool_t       *pool;
    cover_obj_t       cscope;
+   tree_t            unit;
    unsigned          depth;
    unsigned          errors;
 } elab_ctx_t;
@@ -1468,6 +1469,7 @@ static void elab_inherit_context(elab_ctx_t *ctx, const elab_ctx_t *parent)
    ctx->errors   = error_count();
    ctx->pool     = parent->pool;
    ctx->cscope   = parent->cscope;
+   ctx->unit     = ctx->unit ?: parent->unit;
 }
 
 static bool elab_new_errors(const elab_ctx_t *ctx)
@@ -2173,6 +2175,7 @@ static void elab_architecture(tree_t inst, tree_t arch, const elab_ctx_t *ctx)
 
    new_ctx.library = lib_require(ident_until(tree_ident(arch), '.'));
 
+   new_ctx.unit = arch;
    elab_cover_block(&new_ctx, arch);
 
    mod_cache_t *mc = elab_cached_module(tree_to_object(arch), &new_ctx);
@@ -2203,7 +2206,7 @@ static void elab_architecture(tree_t inst, tree_t arch, const elab_ctx_t *ctx)
    elab_vhdl_processes(ei->block, &new_ctx);
 
    if (elab_new_errors(&new_ctx) == 0) {
-      vhdl_cover_block(b, new_ctx.cover, new_ctx.cscope);
+      vhdl_cover_block(b, new_ctx.unit, new_ctx.cover, new_ctx.cscope);
       elab_lower(b, &new_ctx);
    }
 
@@ -2239,6 +2242,7 @@ static void elab_configuration(tree_t inst, tree_t unit, const elab_ctx_t *ctx)
    tree_t arch = tree_ref(config);
    assert(tree_kind(arch) == T_ARCH);
 
+   new_ctx.unit = arch;
    elab_cover_block(&new_ctx, arch);
 
    mod_cache_t *mc = elab_cached_module(tree_to_object(unit), &new_ctx);
@@ -2270,7 +2274,7 @@ static void elab_configuration(tree_t inst, tree_t unit, const elab_ctx_t *ctx)
    elab_vhdl_processes(ei->block, &new_ctx);
 
    if (error_count() == 0) {
-      vhdl_cover_block(b, new_ctx.cover, new_ctx.cscope);
+      vhdl_cover_block(b, new_ctx.unit, new_ctx.cover, new_ctx.cscope);
       elab_lower(b, &new_ctx);
       elab_vhdl_sub_blocks(ei->block, &new_ctx);
    }
@@ -2544,7 +2548,7 @@ static void elab_for_generate(tree_t t, const elab_ctx_t *ctx)
       }
 
       if (elab_new_errors(&new_ctx) == 0) {
-         vhdl_cover_block(b, new_ctx.cover, new_ctx.cscope);
+         vhdl_cover_block(b, new_ctx.unit, new_ctx.cover, new_ctx.cscope);
          elab_lower(b, &new_ctx);
          elab_vhdl_sub_blocks(t, &new_ctx);
       }
@@ -2595,7 +2599,7 @@ static void elab_if_generate(tree_t t, const elab_ctx_t *ctx)
          elab_vhdl_processes(cond, &new_ctx);
 
          if (error_count() == 0) {
-            vhdl_cover_block(b, new_ctx.cover, new_ctx.cscope);
+            vhdl_cover_block(b, new_ctx.unit, new_ctx.cover, new_ctx.cscope);
             elab_lower(b, &new_ctx);
             elab_vhdl_sub_blocks(cond, &new_ctx);
          }
@@ -2635,7 +2639,7 @@ static void elab_case_generate(tree_t t, const elab_ctx_t *ctx)
    elab_vhdl_processes(chosen, &new_ctx);
 
    if (error_count() == 0) {
-      vhdl_cover_block(b, new_ctx.cover, new_ctx.cscope);
+      vhdl_cover_block(b, new_ctx.unit, new_ctx.cover, new_ctx.cscope);
       elab_lower(b, &new_ctx);
       elab_vhdl_sub_blocks(chosen, &new_ctx);
    }
@@ -2717,7 +2721,7 @@ static void elab_vhdl_block(tree_t t, const elab_ctx_t *ctx)
    elab_vhdl_processes(t, &new_ctx);
 
    if (elab_new_errors(&new_ctx) == 0) {
-      vhdl_cover_block(b, new_ctx.cover, new_ctx.cscope);
+      vhdl_cover_block(b, new_ctx.unit, new_ctx.cover, new_ctx.cscope);
       elab_lower(b, &new_ctx);
       elab_vhdl_sub_blocks(t, &new_ctx);
    }
